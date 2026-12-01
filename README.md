@@ -598,6 +598,28 @@ A patch that does not rebuild the expected image is caught by `esp_ota_end`
 before the boot partition moves, and reported as a failed update. The device
 stays on the firmware it was running.
 
+## Update IDs
+
+NervesHub names each attempt at an update with an `update_id`, sent with the
+update. The agent sends it back as `update_id` on every `update_progress` and
+`status_update` about that update: `completed`, `failed`, and the `ignored` or
+`rescheduled` an `UpdateHandler` decides on. NervesHub applies each report to
+the attempt it names, and ignores one about an attempt it has moved on from
+rather than applying it to the next.
+
+A NervesHub from before update IDs sends none. The reports then go without the
+key, as they always have, and NervesHub applies them to whatever update is in
+progress.
+
+While the device is still working on an update, a join also carries it as
+`current_update_id`, next to `currently_downloading_uuid`, which older servers
+read. The agent itself never joins in that window: an update downloads and
+installs inside the session that received it, and the device reboots once it
+is applied. It matters to an application driving `Link` across reconnects,
+which calls `Link::set_update_id` when it takes an update, keeps it set until
+the device reboots into it (`completed` included), and clears it once the
+update fails.
+
 ## Extensions
 
 Off by default, each one asked for individually, and attached only if the

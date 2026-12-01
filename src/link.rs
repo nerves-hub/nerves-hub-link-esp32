@@ -81,6 +81,8 @@ pub struct Link {
     console_wanted: bool,
     joined: bool,
     downloading: Option<String>,
+    /// The `update_id` of the update this device is working on.
+    update_id: Option<String>,
     /// The last heartbeat's ref until its reply arrives.
     heartbeat_ref: Option<String>,
 }
@@ -100,6 +102,7 @@ impl Link {
             console_wanted: false,
             joined: false,
             downloading: None,
+            update_id: None,
             heartbeat_ref: None,
         }
     }
@@ -112,6 +115,28 @@ impl Link {
     /// loses the server's record of the update in progress.
     pub fn set_downloading(&mut self, uuid: Option<String>) {
         self.downloading = uuid;
+    }
+
+    /// Record the update this device is working on, by its
+    /// [`update_id`](UpdatePayload::update_id).
+    ///
+    /// Set it when the device takes an update, and keep it until the device
+    /// reboots into the new firmware, including after `completed` while the
+    /// reboot waits. Clear it once the update ends without being installed,
+    /// after its `failed` has been sent. While it's set, every
+    /// [`send_progress`](Self::send_progress) and
+    /// [`send_status`](Self::send_status) carries it as `update_id`, and a
+    /// join carries it as `current_update_id`, so NervesHub applies each to
+    /// this update and not to one it started since. `None`, or an update from
+    /// a server that sent no ID, leaves the key out of all of them.
+    pub fn set_update_id(&mut self, update_id: Option<String>) {
+        self.update_id = update_id;
+    }
+
+    /// The update this device is working on, as set by
+    /// [`set_update_id`](Self::set_update_id).
+    pub fn update_id(&self) -> Option<&str> {
+        self.update_id.as_deref()
     }
 
     pub fn joined(&self) -> bool {
@@ -131,6 +156,7 @@ impl Link {
         let params = self.metadata.join_params(
             &self.config.device_api_version,
             self.downloading.as_deref(),
+            self.update_id.as_deref(),
             boot,
         );
 
@@ -167,7 +193,12 @@ impl Link {
         stage: Stage,
         percent: u8,
     ) -> Result<(), Error> {
-        let payload = json!({"value": percent, "stage": stage.as_str()});
+        let mut payload = json!({"value": percent, "stage": stage.as_str()});
+
+        if let Some(update_id) = self.update_id.as_deref() {
+            payload["update_id"] = json!(update_id);
+        }
+
         let reference = self.refs.next_ref();
 
         self.send(
@@ -190,13 +221,34 @@ impl Link {
         )
     }
 
+    /// Send a `status_update` about the update this device is working on (see
+    /// [`set_update_id`](Self::set_update_id)), with `extra`'s keys alongside
+    /// `status`.
     pub fn send_status<T: Transport>(
         &mut self,
         transport: &mut T,
         status: &str,
         extra: Value,
     ) -> Result<(), Error> {
+        let update_id = self.update_id.clone();
+        self.send_status_about(transport, update_id.as_deref(), status, extra)
+    }
+
+    /// A `status_update` about the update `update_id` names, which need not be
+    /// the one the device is working on: a declined offer is reported under
+    /// its own ID.
+    fn send_status_about<T: Transport>(
+        &mut self,
+        transport: &mut T,
+        update_id: Option<&str>,
+        status: &str,
+        extra: Value,
+    ) -> Result<(), Error> {
         let mut payload = json!({"status": status});
+
+        if let Some(update_id) = update_id {
+            payload["update_id"] = json!(update_id);
+        }
 
         if let Some(extra) = extra.as_object() {
             for (key, value) in extra {
@@ -567,11 +619,15 @@ impl Link {
             return Ok(Action::None);
         }
 
+        // A declined offer is reported under its own ID: the device never
+        // started working on it.
+        let update_id = payload.update_id.as_deref();
+
         match handler.update_available(&payload) {
             UpdateDecision::Apply => Ok(Action::ApplyUpdate(Box::new(payload))),
 
             UpdateDecision::Ignore { reason } => {
-                self.send_status(transport, "ignored", json!({"reason": reason}))?;
+                self.send_status_about(transport, update_id, "ignored", json!({"reason": reason}))?;
                 Ok(Action::None)
             }
 
@@ -582,8 +638,9 @@ impl Link {
                 // `delay_for` is in minutes, and never under the minimum
                 // nerves_hub_link uses.
                 let delay_for = delay_minutes.max(MIN_RESCHEDULE_MINUTES);
-                self.send_status(
+                self.send_status_about(
                     transport,
+                    update_id,
                     "rescheduled",
                     json!({"delay_for": delay_for, "reason": reason}),
                 )?;
@@ -718,6 +775,192 @@ mod tests {
             .payload
             .get("currently_downloading_uuid")
             .is_none());
+    }
+
+    const UPDATE_ID: &str = "4f1c2a9e-8d3b-4c6a-9e2f-1a2b3c4d5e6f";
+
+    // A rejoin while the device is still working on an update keeps that
+    // attempt. Without the ID, NervesHub abandons it, and counts a failure
+    // for one that may already have completed.
+    #[test]
+    fn the_update_in_progress_is_named_on_join() {
+        let (mut link, mut transport) = (link(), FakeTransport::default());
+        link.set_downloading(Some("uuid-in-flight".into()));
+        link.set_update_id(Some(UPDATE_ID.into()));
+        link.send_join(&mut transport, BootReport::default()).unwrap();
+
+        let params = transport.last().payload;
+        assert_eq!(params["current_update_id"], UPDATE_ID);
+        // Still sent: a server before update IDs reads only this.
+        assert_eq!(params["currently_downloading_uuid"], "uuid-in-flight");
+    }
+
+    // After `completed`, the image is no longer downloading but the update
+    // isn't over until the reboot.
+    #[test]
+    fn a_completed_update_waiting_on_its_reboot_is_still_named_on_join() {
+        let (mut link, mut transport) = (link(), FakeTransport::default());
+        link.set_update_id(Some(UPDATE_ID.into()));
+        link.set_downloading(None);
+        link.send_join(&mut transport, BootReport::default()).unwrap();
+
+        let params = transport.last().payload;
+        assert_eq!(params["current_update_id"], UPDATE_ID);
+        assert!(params.get("currently_downloading_uuid").is_none());
+    }
+
+    #[test]
+    fn an_update_given_up_on_is_not_named_on_join() {
+        let (mut link, mut transport) = (link(), FakeTransport::default());
+        link.set_update_id(Some(UPDATE_ID.into()));
+        link.set_update_id(None);
+        link.send_join(&mut transport, BootReport::default()).unwrap();
+
+        assert!(transport.last().payload.get("current_update_id").is_none());
+    }
+
+    #[test]
+    fn an_idle_device_sends_no_current_update_id() {
+        let (mut link, mut transport) = (link(), FakeTransport::default());
+        link.send_join(&mut transport, BootReport::default()).unwrap();
+
+        assert!(transport.last().payload.get("current_update_id").is_none());
+    }
+
+    #[test]
+    fn progress_and_status_name_the_update_in_progress() {
+        let (mut link, mut transport) = (link(), FakeTransport::default());
+        link.send_join(&mut transport, BootReport::default()).unwrap();
+        link.set_update_id(Some(UPDATE_ID.into()));
+
+        link.send_progress(&mut transport, Stage::Downloading, 42).unwrap();
+        let progress = transport.last();
+        assert_eq!(progress.event, "update_progress");
+        assert_eq!(progress.payload["update_id"], UPDATE_ID);
+        assert_eq!(progress.payload["value"], 42);
+
+        for status in ["completed", "failed"] {
+            link.send_status(&mut transport, status, json!({"reason": "x"})).unwrap();
+            let sent = transport.last();
+            assert_eq!(sent.event, "status_update");
+            assert_eq!(sent.payload["status"], status);
+            assert_eq!(sent.payload["update_id"], UPDATE_ID, "{status}");
+            assert_eq!(sent.payload["reason"], "x");
+        }
+    }
+
+    // A server before update IDs sends none, and gets reports exactly as
+    // before: no key rather than null or "".
+    #[test]
+    fn without_an_update_id_reports_leave_the_key_out() {
+        let (mut link, mut transport) = (link(), FakeTransport::default());
+        link.send_join(&mut transport, BootReport::default()).unwrap();
+
+        link.send_progress(&mut transport, Stage::Downloading, 42).unwrap();
+        assert!(transport.last().payload.get("update_id").is_none());
+
+        link.send_status(&mut transport, "completed", json!({})).unwrap();
+        assert!(transport.last().payload.get("update_id").is_none());
+    }
+
+    fn update_with_id(update_id: &str) -> String {
+        let mut response = update_response();
+        response["update_id"] = json!(update_id);
+        format!(r#"[null,null,"device","update",{response}]"#)
+    }
+
+    #[test]
+    fn an_ignored_update_is_reported_under_its_id() {
+        let (mut link, mut transport) = (link(), FakeTransport::default());
+        link.send_join(&mut transport, BootReport::default()).unwrap();
+
+        let mut handler = Decider(UpdateDecision::Ignore {
+            reason: "on battery".into(),
+        });
+        link.handle_frame(&mut transport, &mut handler, &update_with_id(UPDATE_ID))
+            .unwrap();
+
+        let sent = transport.last();
+        assert_eq!(sent.payload["status"], "ignored");
+        assert_eq!(sent.payload["update_id"], UPDATE_ID);
+    }
+
+    #[test]
+    fn a_rescheduled_update_is_reported_under_its_id() {
+        let (mut link, mut transport) = (link(), FakeTransport::default());
+        link.send_join(&mut transport, BootReport::default()).unwrap();
+
+        let mut handler = Decider(UpdateDecision::Reschedule {
+            delay_minutes: 15,
+            reason: "busy".into(),
+        });
+        link.handle_frame(&mut transport, &mut handler, &update_with_id(UPDATE_ID))
+            .unwrap();
+
+        let sent = transport.last();
+        assert_eq!(sent.payload["status"], "rescheduled");
+        assert_eq!(sent.payload["delay_for"], 15);
+        assert_eq!(sent.payload["update_id"], UPDATE_ID);
+    }
+
+    // Declining an offer says nothing about the update the device is working
+    // on, so the report names the offer.
+    #[test]
+    fn a_declined_offer_is_reported_under_its_own_id_not_the_one_in_progress() {
+        let (mut link, mut transport) = (link(), FakeTransport::default());
+        link.send_join(&mut transport, BootReport::default()).unwrap();
+        link.set_update_id(Some("the-one-in-progress".into()));
+
+        let mut handler = Decider(UpdateDecision::Ignore {
+            reason: "busy".into(),
+        });
+        link.handle_frame(&mut transport, &mut handler, &update_with_id(UPDATE_ID))
+            .unwrap();
+        assert_eq!(transport.last().payload["update_id"], UPDATE_ID);
+
+        // And an offer without one goes without, rather than borrowing it.
+        let frame = format!(r#"[null,null,"device","update",{}]"#, update_response());
+        link.handle_frame(&mut transport, &mut handler, &frame).unwrap();
+        assert!(transport.last().payload.get("update_id").is_none());
+
+        assert_eq!(link.update_id(), Some("the-one-in-progress"));
+    }
+
+    #[test]
+    fn a_declined_offer_without_an_id_is_reported_without_one() {
+        let (mut link, mut transport) = (link(), FakeTransport::default());
+        link.send_join(&mut transport, BootReport::default()).unwrap();
+
+        let mut handler = Decider(UpdateDecision::Reschedule {
+            delay_minutes: 15,
+            reason: "busy".into(),
+        });
+        let frame = format!(r#"[null,null,"device","update",{}]"#, update_response());
+        link.handle_frame(&mut transport, &mut handler, &frame).unwrap();
+
+        let sent = transport.last();
+        assert_eq!(sent.payload["status"], "rescheduled");
+        assert!(sent.payload.get("update_id").is_none());
+    }
+
+    // The ID comes with the update in the join reply too, which is how an
+    // update interrupted by a reboot comes back.
+    #[test]
+    fn an_update_in_the_join_reply_keeps_its_id() {
+        let (mut link, mut transport) = (link(), FakeTransport::default());
+        link.send_join(&mut transport, BootReport::default()).unwrap();
+
+        let mut response = update_response();
+        response["update_id"] = json!(UPDATE_ID);
+        let frame =
+            format!(r#"["1","1","device","phx_reply",{{"status":"ok","response":{response}}}]"#);
+
+        match link.handle_frame(&mut transport, &mut AlwaysApply, &frame).unwrap() {
+            Action::ApplyUpdate(payload) => {
+                assert_eq!(payload.update_id.as_deref(), Some(UPDATE_ID))
+            }
+            other => panic!("expected an update, got {other:?}"),
+        }
     }
 
     #[test]

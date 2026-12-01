@@ -955,6 +955,10 @@ impl<P: Platform, H: UpdateHandler> Agent<P, H> {
         transport: &mut P::Transport,
         update: &crate::update::UpdatePayload,
     ) -> Result<bool, Error> {
+        // Named on every report about this update from here on, so NervesHub
+        // applies each to this attempt and not to one it started since.
+        link.set_update_id(update.update_id.clone());
+
         if let Some((_url, uuid)) = update.actionable() {
             // So that a reconnect mid-download does not look idle to NervesHub,
             // which would clear the inflight update.
@@ -1008,11 +1012,17 @@ impl<P: Platform, H: UpdateHandler> Agent<P, H> {
                 // sent rather than lost to a reboot.
                 log::error!("update failed: {err}");
 
-                link.send_status(
+                let reported = link.send_status(
                     transport,
                     "failed",
                     serde_json::json!({"reason": err.status_reason()}),
-                )?;
+                );
+
+                // The update is over whether or not that got through, and
+                // nothing after it is about this update.
+                link.set_update_id(None);
+
+                reported?;
                 Ok(false)
             }
         }
@@ -1921,6 +1931,136 @@ mod tests {
         let events = events(&shared);
         assert!(events.contains(&"update_progress".to_string()));
         assert!(events.contains(&"rebooting".to_string()));
+    }
+
+    const UPDATE_ID: &str = "4f1c2a9e-8d3b-4c6a-9e2f-1a2b3c4d5e6f";
+
+    /// Every `update_progress` and `status_update` the device sent.
+    fn update_reports(shared: &Rc<RefCell<Shared>>) -> Vec<Message> {
+        shared
+            .borrow()
+            .sent
+            .iter()
+            .map(|frame| Message::decode(frame).unwrap())
+            .filter(|m| m.event == "update_progress" || m.event == "status_update")
+            .collect()
+    }
+
+    fn update_for(image: &[u8], checksum: String, update_id: Option<&str>) -> Value {
+        let mut update = json!({
+            "update_available": true,
+            "firmware_url": "https://example.test/fw.bin",
+            "firmware_meta": {"uuid": "uuid-1"},
+            "size": image.len(),
+            "checksum": checksum
+        });
+
+        if let Some(update_id) = update_id {
+            update["update_id"] = json!(update_id);
+        }
+
+        update
+    }
+
+    #[test]
+    fn every_report_about_an_installed_update_names_it() {
+        let image = vec![7u8; 4096 * 4];
+        let update = update_for(&image, sha256_upper(&image), Some(UPDATE_ID));
+
+        let mut plat = platform(vec![vec![join_reply(update)]]);
+        plat.image = image;
+        let shared = Rc::clone(&plat.shared);
+
+        let mut agent = agent(plat);
+        assert_eq!(agent.run().unwrap(), Stopped::Rebooting);
+
+        let reports = update_reports(&shared);
+        assert!(reports.iter().any(|m| m.event == "update_progress"), "{reports:?}");
+        assert!(
+            reports.iter().any(|m| m.payload["status"] == "completed"),
+            "{reports:?}"
+        );
+
+        for report in &reports {
+            assert_eq!(report.payload["update_id"], UPDATE_ID, "{report:?}");
+        }
+    }
+
+    #[test]
+    fn a_failed_update_is_reported_under_its_id() {
+        let image = vec![7u8; 4096];
+        let update = update_for(&image, "00".repeat(32), Some(UPDATE_ID));
+
+        let mut plat = platform(vec![vec![join_reply(update)]]);
+        plat.image = image;
+        let shared = Rc::clone(&plat.shared);
+
+        let mut agent = agent(plat);
+        let mut transport = agent.platform.connect(&config()).unwrap();
+        let _ = agent.session(&mut transport, &mut false);
+
+        let reports = update_reports(&shared);
+        let failed = reports
+            .iter()
+            .find(|m| m.payload["status"] == "failed")
+            .expect("a failure should be reported");
+        assert_eq!(failed.payload["update_id"], UPDATE_ID);
+
+        for report in &reports {
+            assert_eq!(report.payload["update_id"], UPDATE_ID, "{report:?}");
+        }
+    }
+
+    // A server before update IDs sends none, and gets the reports it always
+    // has: the key left out, not null or "".
+    #[test]
+    fn reports_carry_no_update_id_when_the_server_sent_none() {
+        let image = vec![7u8; 4096 * 4];
+        let update = update_for(&image, sha256_upper(&image), None);
+
+        let mut plat = platform(vec![vec![join_reply(update)]]);
+        plat.image = image;
+        let shared = Rc::clone(&plat.shared);
+
+        let mut agent = agent(plat);
+        assert_eq!(agent.run().unwrap(), Stopped::Rebooting);
+
+        let reports = update_reports(&shared);
+        assert!(!reports.is_empty());
+
+        for report in &reports {
+            assert!(report.payload.get("update_id").is_none(), "{report:?}");
+        }
+    }
+
+    // A failed update is over. The next update's reports name that one, or
+    // nothing if it came without an ID, and never the one that failed.
+    #[test]
+    fn a_failed_updates_id_is_not_carried_into_the_next() {
+        let image = vec![7u8; 4096];
+        let first = update_for(&image, "00".repeat(32), Some(UPDATE_ID));
+        let second = update_for(&image, "00".repeat(32), None);
+
+        let mut plat = platform(vec![vec![
+            join_reply(first),
+            Ok(Some(format!(r#"[null,null,"device","update",{second}]"#))),
+        ]]);
+        plat.image = image;
+        let shared = Rc::clone(&plat.shared);
+
+        let mut agent = agent(plat);
+        let mut transport = agent.platform.connect(&config()).unwrap();
+        let _ = agent.session(&mut transport, &mut false);
+
+        let reports = update_reports(&shared);
+        let failures: Vec<&Message> = reports
+            .iter()
+            .filter(|m| m.payload["status"] == "failed")
+            .collect();
+        assert_eq!(failures.len(), 2, "{reports:?}");
+
+        assert_eq!(failures[0].payload["update_id"], UPDATE_ID);
+        assert!(failures[1].payload.get("update_id").is_none(), "{:?}", failures[1]);
     }
 
     // Storage that is busy for a moment shouldn't cost an update. The agent

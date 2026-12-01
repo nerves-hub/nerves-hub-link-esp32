@@ -60,12 +60,20 @@ pub fn chip_name(chip_id: u16) -> Option<&'static str> {
 impl FirmwareMetadata {
     /// The `phx_join` payload.
     ///
-    /// `currently_downloading_uuid` lets NervesHub resume rather than restart an
-    /// update that was interrupted by a reboot; `None` omits it.
+    /// Both of the others are about an update the device is still working on,
+    /// and `None` omits each. NervesHub abandons an update in progress for a
+    /// device that joins naming neither.
+    ///
+    /// - `currently_downloading_uuid`: the firmware UUID of the image being
+    ///   downloaded. Every NervesHub reads it, and keeps the update in progress.
+    /// - `current_update_id`: the update's `update_id`, sent as
+    ///   `current_update_id`. A NervesHub with update IDs keeps that attempt,
+    ///   or reopens it if it went unanswered, and abandons any other.
     pub fn join_params(
         &self,
         device_api_version: &str,
         currently_downloading_uuid: Option<&str>,
+        current_update_id: Option<&str>,
         boot: BootReport,
     ) -> Value {
         let mut params = json!({
@@ -80,6 +88,10 @@ impl FirmwareMetadata {
 
         if let Some(uuid) = currently_downloading_uuid {
             params["currently_downloading_uuid"] = json!(uuid);
+        }
+
+        if let Some(update_id) = current_update_id {
+            params["current_update_id"] = json!(update_id);
         }
 
         params["meta"] = boot.payload();
@@ -201,7 +213,7 @@ mod tests {
 
     #[test]
     fn join_params_match_what_nerveshub_reads() {
-        let params = metadata().join_params("2.2.0", None, BootReport::default());
+        let params = metadata().join_params("2.2.0", None, None, BootReport::default());
 
         // These key names are a contract with
         // NervesHub.Firmwares.UpdateTool.EspIdf.metadata_from_device/1.
@@ -215,21 +227,44 @@ mod tests {
 
     #[test]
     fn no_uuid_is_sent() {
-        let params = metadata().join_params("2.2.0", None, BootReport::default());
+        let params = metadata().join_params("2.2.0", None, None, BootReport::default());
         assert!(params.get("uuid").is_none());
         assert!(params.get("nerves_fw_uuid").is_none());
     }
 
     #[test]
     fn currently_downloading_is_omitted_when_absent() {
-        let params = metadata().join_params("2.2.0", None, BootReport::default());
+        let params = metadata().join_params("2.2.0", None, None, BootReport::default());
         assert!(params.get("currently_downloading_uuid").is_none());
     }
 
     #[test]
     fn currently_downloading_is_included_when_present() {
-        let params = metadata().join_params("2.2.0", Some("abc-123"), BootReport::default());
+        let params = metadata().join_params("2.2.0", Some("abc-123"), None, BootReport::default());
         assert_eq!(params["currently_downloading_uuid"], "abc-123");
+    }
+
+    // Older servers read only `currently_downloading_uuid`, so it goes
+    // alongside the update ID rather than being replaced by it.
+    #[test]
+    fn the_current_update_id_goes_alongside_the_firmware_uuid() {
+        let params = metadata().join_params(
+            "2.2.0",
+            Some("abc-123"),
+            Some("4f1c2a9e-8d3b-4c6a-9e2f-1a2b3c4d5e6f"),
+            BootReport::default(),
+        );
+
+        assert_eq!(params["currently_downloading_uuid"], "abc-123");
+        assert_eq!(params["current_update_id"], "4f1c2a9e-8d3b-4c6a-9e2f-1a2b3c4d5e6f");
+    }
+
+    // Left out rather than sent as null or "", as a server before update IDs
+    // has never seen the key.
+    #[test]
+    fn no_current_update_id_is_sent_without_one() {
+        let params = metadata().join_params("2.2.0", Some("abc-123"), None, BootReport::default());
+        assert!(params.get("current_update_id").is_none());
     }
 
     // NervesHub reads both of these from the join, under "meta". A device that
@@ -255,7 +290,7 @@ mod tests {
             firmware_validated: true,
             firmware_auto_revert_detected: false,
         };
-        let params = metadata().join_params("2.2.0", None, boot);
+        let params = metadata().join_params("2.2.0", None, None, boot);
 
         assert_eq!(params["meta"]["firmware_validated"], json!(true));
         assert_eq!(params["meta"]["firmware_auto_revert_detected"], json!(false));
@@ -267,7 +302,7 @@ mod tests {
             firmware_validated: false,
             firmware_auto_revert_detected: true,
         };
-        let params = metadata().join_params("2.2.0", None, boot);
+        let params = metadata().join_params("2.2.0", None, None, boot);
 
         assert_eq!(params["meta"]["firmware_auto_revert_detected"], json!(true));
         assert_eq!(params["meta"]["firmware_validated"], json!(false));

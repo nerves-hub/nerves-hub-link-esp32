@@ -25,6 +25,25 @@ pub struct UpdatePayload {
     pub partials_checksums: Option<Vec<String>>,
     #[serde(default)]
     pub deployment_id: Option<i64>,
+    /// The ID NervesHub gave this attempt at the update.
+    ///
+    /// Sent back with every progress and status report about the update, so
+    /// NervesHub applies each to the attempt it names. A report about an
+    /// attempt it has moved on from is ignored, rather than landing on the
+    /// next one. Servers before update IDs don't send it, and an empty string
+    /// reads as none: either way the reports go without one, as they always
+    /// have.
+    #[serde(default, deserialize_with = "non_empty")]
+    pub update_id: Option<String>,
+}
+
+/// `None` for an absent, null or empty string. NervesHub treats an empty ID as
+/// no ID, so it isn't sent back as one.
+fn non_empty<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let value: Option<String> = Option::deserialize(deserializer)?;
+    Ok(value.filter(|id| !id.is_empty()))
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -192,6 +211,38 @@ mod tests {
             ))
         );
         assert_eq!(payload.size, Some(1_048_576));
+        assert_eq!(payload.update_id, None, "a server before update IDs sends none");
+    }
+
+    #[test]
+    fn parses_the_update_id() {
+        let payload = UpdatePayload::parse(&json!({
+            "update_available": true,
+            "firmware_url": "https://example.test/fw.bin",
+            "firmware_meta": {"uuid": "abababab-abab-abab-abab-abababababab"},
+            "update_id": "4f1c2a9e-8d3b-4c6a-9e2f-1a2b3c4d5e6f"
+        }))
+        .unwrap();
+
+        assert_eq!(
+            payload.update_id.as_deref(),
+            Some("4f1c2a9e-8d3b-4c6a-9e2f-1a2b3c4d5e6f")
+        );
+    }
+
+    // NervesHub reads an empty ID as none, so it's kept as none rather than
+    // sent back as an ID.
+    #[test]
+    fn a_null_or_empty_update_id_is_none() {
+        for update_id in [json!(null), json!("")] {
+            let payload = UpdatePayload::parse(&json!({
+                "update_available": false,
+                "update_id": update_id
+            }))
+            .unwrap();
+
+            assert_eq!(payload.update_id, None, "{update_id}");
+        }
     }
 
     // The server can only send a url it has; a truncated payload should not be
