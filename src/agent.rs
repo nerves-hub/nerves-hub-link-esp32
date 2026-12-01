@@ -967,18 +967,17 @@ impl<P: Platform, H: UpdateHandler> Agent<P, H> {
 
         match outcome {
             Ok(()) => {
-                link.send_progress(transport, Stage::Updating, 100)?;
-
-                // The image is written to the inactive slot and the bootloader
-                // is pointed at it: downloaded and applied, which is what
-                // `completed` claims. It is not a claim that the image works --
-                // nothing has run it yet. That comes after the reboot, from
-                // `firmware_validated`, and the two are deliberately separate:
-                // an update that completes and then rolls back has to be
-                // distinguishable from one that completes and stays.
-                link.send_status(transport, "completed", serde_json::json!({}))?;
-
-                link.send_rebooting(transport)?;
+                // The image is committed and the bootloader points at it, so
+                // the device reboots into it whether or not NervesHub hears
+                // about it. Returning the send's error instead left it running
+                // the old firmware with the new one waiting: it reconnected,
+                // NervesHub ended the update as abandoned, which counts as a
+                // failure, and offered it again, and the device downloaded it a
+                // second time. After the reboot it joins on the new firmware,
+                // which is how NervesHub learns the update succeeded anyway.
+                if let Err(err) = report_applied(link, transport) {
+                    log::warn!("could not report the applied update ({err}); rebooting anyway");
+                }
 
                 // A send returns once the bytes reach the socket, not once they
                 // reach the server, and `restart` is an immediate reset -- so
@@ -1049,6 +1048,25 @@ impl<P: Platform, H: UpdateHandler> Agent<P, H> {
 
         install(update, &mut http, &mut sink, step, &mut pump).map(|_report| ())
     }
+}
+
+/// Tell NervesHub an update is applied and the device is about to reboot.
+///
+/// Stops at the first send that fails. On the device each send can wait out
+/// the socket's send timeout, and a reboot that is going to happen anyway
+/// shouldn't wait on all three.
+fn report_applied<T: Transport>(link: &mut Link, transport: &mut T) -> Result<(), Error> {
+    link.send_progress(transport, Stage::Updating, 100)?;
+
+    // The image is written to the inactive slot and the bootloader is pointed
+    // at it: downloaded and applied, which is what `completed` claims. It is
+    // not a claim that the image works -- nothing has run it yet. That comes
+    // after the reboot, from `firmware_validated`, and the two are
+    // deliberately separate: an update that completes and then rolls back has
+    // to be distinguishable from one that completes and stays.
+    link.send_status(transport, "completed", serde_json::json!({}))?;
+
+    link.send_rebooting(transport)
 }
 
 /// Keeps the connection alive while an image comes down.
@@ -1181,13 +1199,18 @@ mod tests {
         /// A socket that has gone away under a write, which is what a close
         /// racing a heartbeat looks like from the sending side.
         send_fails: bool,
+        /// A socket that goes away once the image is committed, under the
+        /// reports that follow it.
+        fails_once_committed: bool,
         /// Answer each heartbeat as Phoenix does, next in line to be read.
         answer_heartbeats: bool,
     }
 
     impl Transport for FakeTransport {
         fn send(&mut self, frame: &str) -> Result<(), Error> {
-            if self.send_fails {
+            let committed = self.shared.borrow().commits > 0;
+
+            if self.send_fails || (self.fails_once_committed && committed) {
                 return Err(Error::Transport("closed".into()));
             }
 
@@ -1272,6 +1295,7 @@ mod tests {
         /// winds this up rather than building a multi-megabyte image.
         clock_step_ms: u64,
         send_fails: bool,
+        fails_once_committed: bool,
         answer_heartbeats: bool,
     }
 
@@ -1300,6 +1324,7 @@ mod tests {
                 shared: Rc::clone(&self.shared),
                 incoming: Rc::new(RefCell::new(frames)),
                 send_fails: self.send_fails,
+                fails_once_committed: self.fails_once_committed,
                 answer_heartbeats: self.answer_heartbeats,
             })
         }
@@ -1390,6 +1415,7 @@ mod tests {
             clock_ms: 0,
             clock_step_ms: 1,
             send_fails: false,
+            fails_once_committed: false,
             answer_heartbeats: false,
         }
     }
@@ -2003,6 +2029,39 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("checksum"));
+    }
+
+    // The image is committed before `completed` and `rebooting` go out. A
+    // socket that drops under them used to skip the restart: the device
+    // reconnected on the old firmware with the new one waiting, NervesHub
+    // ended the update as abandoned, and the device downloaded it again.
+    #[test]
+    fn an_applied_update_reboots_even_if_reporting_it_fails() {
+        let image = vec![7u8; 4096];
+
+        let update = json!({
+            "update_available": true,
+            "firmware_url": "https://example.test/fw.bin",
+            "firmware_meta": {"uuid": "uuid-1"},
+            "size": image.len(),
+            "checksum": sha256_upper(&image)
+        });
+
+        let mut plat = platform(vec![vec![join_reply(update)]]);
+        plat.image = image;
+        plat.fails_once_committed = true;
+        let shared = Rc::clone(&plat.shared);
+
+        let mut agent = agent(plat);
+        let stopped = agent.run();
+
+        assert!(matches!(stopped, Ok(Stopped::Rebooting)), "{stopped:?}");
+        assert_eq!(shared.borrow().commits, 1);
+        assert_eq!(shared.borrow().restarts, 1);
+        assert_eq!(shared.borrow().connects, 1, "reconnected instead of rebooting");
+
+        // None of the reports got out, so this is the path being tested.
+        assert!(!events(&shared).contains(&"status_update".to_string()));
     }
 
     #[test]
