@@ -26,7 +26,11 @@
 //! with nothing to debug from. The tests check against vectors produced by an
 //! implementation that a running NervesHub accepted.
 
+use std::fmt;
+
 use hmac::{Hmac, Mac};
+
+use crate::error::Error;
 use sha2::Sha256;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -39,11 +43,24 @@ const DEFAULT_KEY_LENGTH: usize = 32;
 const DEFAULT_MAX_AGE_SECS: i64 = 86_400;
 
 /// A shared secret issued by NervesHub, for a product or a single device.
-#[derive(Clone, Debug)]
+///
+/// `Debug` prints the key, which names the secret, and not the secret.
+#[derive(Clone)]
 pub struct SharedSecret {
     /// The key, `nhp_…` for a product secret or `nhd_…` for a device one.
     pub key: String,
     pub secret: String,
+}
+
+// By hand, so that a `{:?}` of a `Config` -- in a log line, which the logging
+// extension then sends on, or in a panic message -- doesn't carry the secret.
+impl fmt::Debug for SharedSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SharedSecret")
+            .field("key", &self.key)
+            .field("secret", &"<redacted>")
+            .finish()
+    }
 }
 
 impl SharedSecret {
@@ -81,6 +98,33 @@ impl SharedSecret {
             ("x-nh-signature".into(), token(&derived, &payload)),
         ]
     }
+}
+
+/// The headers as the block the websocket upgrade sends: `name: value\r\n`
+/// for each.
+///
+/// Refuses a value that would end its own line. The key is configuration, but
+/// configuration a device may have been handed at provisioning -- over BLE,
+/// from a QR code, from a partition someone else wrote -- and a line break in
+/// it would put headers of its author's choosing on the request.
+#[cfg_attr(not(target_os = "espidf"), allow(dead_code))]
+pub(crate) fn header_block(headers: &[(String, String)]) -> Result<String, Error> {
+    let mut block = String::new();
+
+    for (name, value) in headers {
+        if value.chars().any(char::is_control) {
+            return Err(Error::Identity(format!(
+                "the shared secret's {name} holds a control character"
+            )));
+        }
+
+        block.push_str(name);
+        block.push_str(": ");
+        block.push_str(value);
+        block.push_str("\r\n");
+    }
+
+    Ok(block)
 }
 
 /// The salt the signing key is derived from.
@@ -241,6 +285,34 @@ mod tests {
         assert_eq!(get("x-nh-time"), SIGNED_AT.to_string());
         assert_eq!(get("x-nh-signature"), TOKEN);
         assert_eq!(headers.len(), 4);
+    }
+
+    #[test]
+    fn debug_names_the_key_and_not_the_secret() {
+        let printed = format!("{:?}", SharedSecret::new(KEY, SECRET));
+
+        assert!(printed.contains(KEY), "{printed}");
+        assert!(!printed.contains(SECRET), "{printed}");
+    }
+
+    #[test]
+    fn the_header_block_is_a_line_per_header() {
+        let headers = SharedSecret::new(KEY, SECRET).headers(IDENTIFIER, SIGNED_AT);
+        let block = header_block(&headers).unwrap();
+
+        assert_eq!(block.matches("\r\n").count(), 4);
+        assert!(block.starts_with("x-nh-alg: NH1-HMAC-SHA256-1000-32\r\nx-nh-key: nhp_abc123\r\n"));
+        assert!(block.ends_with("\r\n"));
+    }
+
+    // A key that ends its own line would add headers to the upgrade request.
+    #[test]
+    fn a_key_with_a_line_break_is_refused() {
+        for key in ["nhp_abc\r\nx-forwarded-for: 10.0.0.1", "nhp_abc\nhost: other", "nhp\0abc"] {
+            let headers = SharedSecret::new(key, SECRET).headers(IDENTIFIER, SIGNED_AT);
+
+            assert!(matches!(header_block(&headers), Err(Error::Identity(_))), "{key:?}");
+        }
     }
 
     // The boundary the millisecond timestamp sits above: below it Erlang writes
