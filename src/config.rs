@@ -1,6 +1,7 @@
 //! Connection configuration.
 
 use std::ffi::{CStr, CString};
+use std::fmt;
 
 use crate::error::Error;
 use crate::extensions::Enabled;
@@ -22,7 +23,9 @@ use crate::tls_session::TlsSession;
 /// call, and a clone shares them. A device's identity lives as long as the
 /// program does, so a one-time leak is an honest representation of that — the
 /// alternative is a self-referential `Config`.
-#[derive(Debug, Clone)]
+///
+/// `Debug` prints neither the private key nor the shared secret.
+#[derive(Clone)]
 pub enum Credentials {
     ClientCertificate {
         certificate: &'static CStr,
@@ -37,6 +40,26 @@ pub enum Credentials {
         identifier: String,
         secret: SharedSecret,
     },
+}
+
+// By hand, so that a `{:?}` of a `Config` -- in a log line, which the logging
+// extension then sends on, or in a panic message -- says which credentials
+// these are without carrying them.
+impl fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Credentials::ClientCertificate { certificate, .. } => f
+                .debug_struct("ClientCertificate")
+                .field("certificate_bytes", &certificate.to_bytes().len())
+                .field("private_key", &"<redacted>")
+                .finish(),
+            Credentials::SharedSecret { identifier, secret } => f
+                .debug_struct("SharedSecret")
+                .field("identifier", identifier)
+                .field("secret", secret)
+                .finish(),
+        }
+    }
 }
 
 impl Credentials {
@@ -213,6 +236,27 @@ mod tests {
             "devices.nerves-hub.org",
             Credentials::client_certificate(b"cert-pem".to_vec(), b"key-pem".to_vec()).unwrap(),
         )
+    }
+
+    // A `Config` gets printed: in a log line while bringing a device up, in a
+    // panic message. Neither should hand out the device's identity.
+    #[test]
+    fn debug_keeps_the_private_key_and_the_secret_to_itself() {
+        let certificate = Config::new(
+            "devices.nerves-hub.org",
+            Credentials::client_certificate(b"CERT-PEM".to_vec(), b"KEY-PEM-BYTES".to_vec()).unwrap(),
+        );
+        let printed = format!("{certificate:?}");
+        assert!(!printed.contains("KEY-PEM-BYTES"), "{printed}");
+        assert!(printed.contains("certificate_bytes: 8"), "{printed}");
+
+        let secret = Config::new(
+            "devices.nerves-hub.org",
+            Credentials::shared_secret("device-1", "nhp_key", "the-secret-value"),
+        );
+        let printed = format!("{secret:?}");
+        assert!(!printed.contains("the-secret-value"), "{printed}");
+        assert!(printed.contains("device-1") && printed.contains("nhp_key"), "{printed}");
     }
 
     // The default is what this crate always used, so a WiFi device sees no

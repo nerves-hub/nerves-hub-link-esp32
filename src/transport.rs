@@ -131,15 +131,32 @@ impl WebSocketTransport {
                 // default — so a device whose clock is wrong fails to join in a
                 // way that looks like a bad secret. Run SNTP before connecting.
                 let signed_at = crate::shared_secret::now_secs();
-                let block = secret
-                    .headers(identifier, signed_at)
-                    .into_iter()
-                    .map(|(name, value)| format!("{name}: {value}\r\n"))
-                    .collect::<String>();
+                let block =
+                    crate::shared_secret::header_block(&secret.headers(identifier, signed_at))?;
 
                 (None, Some(block))
             }
         };
+
+        if !config.use_tls {
+            // A certificate is presented in the TLS handshake and nowhere
+            // else, so without TLS the device would connect as nobody.
+            if client_certificate.is_some() {
+                return Err(Error::Identity(
+                    "a client certificate needs TLS, and `use_tls` is off".into(),
+                ));
+            }
+
+            // Said on every connection, by the library rather than by an
+            // example someone copied from: the signed headers go out in
+            // clear, and nothing proves the far end is NervesHub -- to a
+            // device that takes its firmware from it.
+            log::warn!(
+                "connecting to {}:{} without TLS: the server is not authenticated",
+                config.host,
+                config.port
+            );
+        }
 
         let connect_timeout = Duration::from_secs(config.connect_timeout_secs);
 
