@@ -132,6 +132,12 @@ pub fn parse(
         None => return Err(format!("the reply carried no {NONCE_HEADER} header")),
     }
 
+    // The reply is a flat object. Refused before it is parsed, for the reason
+    // a message from NervesHub is: see `MAX_NESTING`.
+    if !crate::message::json_nests_within(body, crate::message::MAX_NESTING) {
+        return Err("the reply was nested too deep to be a whenwhere answer".into());
+    }
+
     let value: serde_json::Value =
         serde_json::from_str(body).map_err(|e| format!("the reply was not JSON: {e}"))?;
 
@@ -146,6 +152,12 @@ pub fn parse(
     let (Some(latitude), Some(longitude)) = (number("latitude"), number("longitude")) else {
         return Err("the reply carried no position".into());
     };
+
+    // `"NaN"` and `"inf"` parse as floats, and NervesHub stores what it is
+    // sent. A position off the map is no position.
+    if !(-90.0..=90.0).contains(&latitude) || !(-180.0..=180.0).contains(&longitude) {
+        return Err("the reply's position is not on the map".into());
+    }
 
     Ok(Reading {
         latitude,
@@ -323,6 +335,31 @@ mod tests {
 
         assert_eq!(reading.latitude, -36.8869);
         assert_eq!(reading.city, None);
+    }
+
+    // The service is someone else's, and NervesHub puts what it is told on a
+    // map.
+    #[test]
+    fn a_position_that_is_not_on_the_map_is_refused() {
+        for (latitude, longitude) in [
+            ("NaN", "18.07"),
+            ("59.33", "inf"),
+            ("91", "18.07"),
+            ("59.33", "-180.5"),
+        ] {
+            let body = format!(r#"{{"latitude":"{latitude}","longitude":"{longitude}"}}"#);
+            let result = parse(&body, "abc", Some("abc"));
+
+            assert!(result.is_err(), "{latitude}, {longitude}: {result:?}");
+        }
+    }
+
+    #[test]
+    fn a_reply_nested_too_deep_is_refused_before_it_is_parsed() {
+        let body = format!(r#"{{"latitude":1,"longitude":2,"x":{}{}}}"#, "[".repeat(100), "]".repeat(100));
+
+        let err = parse(&body, "abc", Some("abc")).unwrap_err();
+        assert!(err.contains("nested too deep"), "{err}");
     }
 
     #[test]
