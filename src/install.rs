@@ -129,7 +129,16 @@ where
         return Err(Error::Download("update has no firmware url".into()));
     };
 
-    match download(update, url, http, sink, progress_step_percent, on_progress) {
+    // Refused before anything is asked for or written. The checksum arrives
+    // on the device socket, which is authenticated; the image arrives from
+    // wherever `firmware_url` leads, which is another host and need not be
+    // HTTPS. Without one, whatever that host or anything on the path to it
+    // chose to send would be made the boot partition.
+    let Some(expected) = update.expected_checksum() else {
+        return Err(Error::UnverifiableUpdate);
+    };
+
+    match download(update, url, expected, http, sink, progress_step_percent, on_progress) {
         Ok(report) => {
             // Commit last, and only after the checksum matched. Rollback would
             // catch a corrupt image, but at the cost of two reboots and it
@@ -147,6 +156,7 @@ where
 fn download<H, S, P>(
     update: &UpdatePayload,
     url: &str,
+    expected: &str,
     http: &mut H,
     sink: &mut S,
     progress_step_percent: u8,
@@ -177,13 +187,11 @@ where
         return Err(Error::Download("image was empty".into()));
     }
 
-    if let Some(expected) = update.checksum.as_deref() {
-        if !checksum::matches(expected, &actual) {
-            return Err(Error::ChecksumMismatch {
-                expected: expected.to_string(),
-                actual,
-            });
-        }
+    if !checksum::matches(expected, &actual) {
+        return Err(Error::ChecksumMismatch {
+            expected: expected.to_string(),
+            actual,
+        });
     }
 
     Ok(InstallReport {
@@ -420,7 +428,13 @@ mod tests {
         hasher.finalize_hex_upper()
     }
 
+    /// An update for `body`, with its true checksum unless one is given.
     fn update_for(body: &[u8], checksum: Option<String>) -> UpdatePayload {
+        update_with(body, Some(checksum.unwrap_or_else(|| sha256_upper(body))))
+    }
+
+    /// As [`update_for`], but `None` is an update that names no checksum.
+    fn update_with(body: &[u8], checksum: Option<String>) -> UpdatePayload {
         let mut value = json!({
             "update_available": true,
             "firmware_url": "https://example.test/fw.bin",
@@ -514,6 +528,26 @@ mod tests {
         assert!(matches!(result, Err(Error::ChecksumMismatch { .. })));
         assert!(!sink.committed);
         assert!(sink.aborted);
+    }
+
+    // The image comes from another host than the one that was authenticated,
+    // and the checksum is all that ties the two together. Nothing is asked
+    // for, and the slot is never opened.
+    #[test]
+    fn an_update_without_a_checksum_is_refused_before_anything_is_downloaded() {
+        let body = image();
+
+        for checksum in [None, Some(String::new()), Some("   ".into())] {
+            let update = update_with(&body, checksum);
+            let (mut http, mut sink) = (FakeHttp::new(&body), FakeSink::default());
+
+            let (result, _) = run(&update, &mut http, &mut sink);
+
+            assert!(matches!(result, Err(Error::UnverifiableUpdate)), "{result:?}");
+            assert!(http.opened.is_empty());
+            assert!(sink.written.is_empty());
+            assert!(!sink.committed);
+        }
     }
 
     #[test]

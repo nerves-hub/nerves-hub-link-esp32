@@ -577,6 +577,24 @@ and boots its predecessor. That predecessor then says so in its join
 (`firmware_auto_revert_detected`) and logs a warning, for as long as the
 failed image is still in the other slot.
 
+## What an update is checked against
+
+NervesHub sends the SHA-256 of the download with each update, on the device
+socket, which is authenticated. The image itself comes from wherever
+`firmware_url` leads: object storage, a CDN or a firmware proxy, over HTTPS or
+plain HTTP. The checksum is what ties the two together, so the download is
+hashed as it arrives and the slot only becomes the boot partition if it
+matches.
+
+An update that names no checksum is refused before anything is downloaded and
+reported to NervesHub as `failed`. NervesHub has computed one for every upload
+since April 2026, which is before it accepted ESP-IDF images, so this only
+happens against a server that isn't NervesHub.
+
+The checksum shows the download is the file NervesHub has, not who built it.
+For that, turn on Secure Boot: `esp_ota_end` then verifies the image's
+signature before the boot partition moves.
+
 ## Delta updates
 
 NervesHub sends a patch rather than a whole image where it has one. On the

@@ -28,6 +28,9 @@ pub enum Error {
     Ota(String),
     /// The downloaded image did not match the checksum NervesHub advertised.
     ChecksumMismatch { expected: String, actual: String },
+    /// The update named no checksum, so nothing was downloaded: there would
+    /// have been nothing to check the image against.
+    UnverifiableUpdate,
     /// A console command failed. Printed at the terminal that asked.
     Console(String),
 }
@@ -59,6 +62,10 @@ impl fmt::Display for Error {
             Error::ChecksumMismatch { expected, actual } => {
                 write!(f, "checksum mismatch: expected {expected}, got {actual}")
             }
+            Error::UnverifiableUpdate => write!(
+                f,
+                "update refused: it carries no checksum, so the image could not be verified"
+            ),
             Error::Console(msg) => write!(f, "{msg}"),
         }
     }
