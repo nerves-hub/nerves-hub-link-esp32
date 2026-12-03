@@ -160,6 +160,56 @@ pub mod event {
     // reconnect loop that works, which the network already required.
 }
 
+/// The deepest a message may nest, the five-element array it travels in
+/// included. One that goes deeper is refused before it is decoded.
+///
+/// A message is decoded into a [`Value`] by recursion, a stack frame or more
+/// for each level, and dropped the same way. serde_json stops at 128 levels
+/// and rmp_serde at 1024, which are limits for a desktop's stack. On an
+/// ESP32-C3 with a 16 KiB main task stack, a 270-byte text frame nested 120
+/// deep overran it: a stack protection fault and a reset, again on every
+/// reconnect for as long as the frame kept coming.
+///
+/// Nothing NervesHub sends is more than five deep. That is an update, or the
+/// invitation to the extensions channel.
+pub const MAX_NESTING: usize = 16;
+
+/// Whether `raw`, read as JSON, nests no deeper than `limit` arrays and
+/// objects. It reads the brackets alone, outside strings, so it says nothing
+/// about whether `raw` is JSON at all: that is the parser's to find, once this
+/// has said the parser can afford to look.
+pub fn json_nests_within(raw: &str, limit: usize) -> bool {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+
+    for byte in raw.bytes() {
+        if in_string {
+            match byte {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+
+        match byte {
+            b'"' => in_string = true,
+            b'[' | b'{' => {
+                depth += 1;
+                if depth > limit {
+                    return false;
+                }
+            }
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+
+    true
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Message {
     pub join_ref: Option<String>,
@@ -197,6 +247,12 @@ impl Message {
     }
 
     pub fn decode(raw: &str) -> Result<Self, serde_json::Error> {
+        if !json_nests_within(raw, MAX_NESTING) {
+            return Err(serde::de::Error::custom(format_args!(
+                "nested more than {MAX_NESTING} deep"
+            )));
+        }
+
         let (join_ref, reference, topic, event, payload): (
             Option<String>,
             Option<String>,
@@ -252,8 +308,14 @@ impl Message {
     /// device sent, but msgpack lets another server send integers, and a ref
     /// is only ever compared as text.
     pub fn decode_msgpack(raw: &[u8]) -> Result<Self, rmp_serde::decode::Error> {
+        // rmp_serde's own limit is 1024: see `MAX_NESTING`. It counts down
+        // and refuses on reaching zero, so the level it is given is the first
+        // one refused.
+        let mut deserializer = rmp_serde::Deserializer::from_read_ref(raw);
+        deserializer.set_max_depth(MAX_NESTING + 1);
+
         let (join_ref, reference, topic, event, payload): (Value, Value, String, String, Value) =
-            rmp_serde::from_slice(raw)?;
+            serde::Deserialize::deserialize(&mut deserializer)?;
 
         Ok(Self {
             join_ref: reference_text(join_ref),
@@ -338,6 +400,76 @@ impl RefGenerator {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A message whose payload is `levels` arrays, one inside the next, so the
+    /// whole nests `levels + 1` deep.
+    fn nested_json(levels: usize) -> String {
+        format!(r#"[null,null,"device","x",{}{}]"#, "[".repeat(levels), "]".repeat(levels))
+    }
+
+    fn nested_msgpack(levels: usize) -> Vec<u8> {
+        let mut raw = vec![0x95, 0xc0, 0xc0];
+        raw.extend_from_slice(b"\xa6device\xa1x");
+        raw.extend(std::iter::repeat(0x91).take(levels - 1));
+        raw.push(0x90);
+        raw
+    }
+
+    // Decoding recurses once a level, and a device's stack is a few KiB: this
+    // frame reset an ESP32-C3 each time it arrived.
+    #[test]
+    fn a_json_message_nested_too_deep_is_refused_before_it_is_parsed() {
+        assert!(Message::decode(&nested_json(MAX_NESTING - 1)).is_ok());
+
+        for levels in [MAX_NESTING, 120, 5_000] {
+            let err = Message::decode(&nested_json(levels)).unwrap_err();
+            assert!(err.to_string().contains("nested more than"), "{levels}: {err}");
+        }
+
+        // Objects count as arrays do.
+        let objects = format!(
+            r#"[null,null,"device","x",{}1{}]"#,
+            r#"{"a":"#.repeat(MAX_NESTING),
+            "}".repeat(MAX_NESTING)
+        );
+        assert!(Message::decode(&objects).is_err());
+    }
+
+    #[test]
+    fn a_msgpack_message_nested_too_deep_is_refused() {
+        assert!(Message::decode_msgpack(&nested_msgpack(MAX_NESTING - 1)).is_ok());
+
+        for levels in [MAX_NESTING, 1_000] {
+            let err = Message::decode_msgpack(&nested_msgpack(levels)).unwrap_err();
+            assert!(err.to_string().contains("depth limit"), "{levels}: {err}");
+        }
+    }
+
+    // Brackets in a string are text, however many there are.
+    #[test]
+    fn brackets_inside_strings_are_not_nesting() {
+        let message = format!(
+            r#"[null,null,"console","dn",{{"data":"{} \" {} \\"}}]"#,
+            "[{".repeat(100),
+            "[".repeat(100)
+        );
+
+        assert!(json_nests_within(&message, 2));
+        assert!(!json_nests_within(&message, 1));
+        assert_eq!(Message::decode(&message).unwrap().event, "dn");
+    }
+
+    // What NervesHub does send has to fit, with room to grow.
+    #[test]
+    fn the_deepest_real_messages_are_well_inside_the_limit() {
+        let update = r#"["1",null,"device","update",{"update_available":true,"firmware_meta":{"uuid":"u","misc":{"a":[1]}}}]"#;
+        let invitation = r#"["1",null,"device","extensions:get",{"extensions":{"logging":["0.1.0","0.0.1"]}}]"#;
+
+        for message in [update, invitation] {
+            assert!(json_nests_within(message, 5), "{message}");
+            assert!(Message::decode(message).is_ok());
+        }
+    }
 
     #[test]
     fn encodes_as_a_five_element_array() {
