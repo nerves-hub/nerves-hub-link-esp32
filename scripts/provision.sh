@@ -27,6 +27,11 @@
 
 set -euo pipefail
 
+# Everything this writes holds the device's private key: the copies in the
+# work directory, and the NVS image left in the current directory when no port
+# is given. Readable by this user and nobody else.
+umask 077
+
 USAGE="usage: provision.sh [--ca <ca-name>] <device-identifier> [serial-port]"
 
 CA_NAME=""
@@ -37,6 +42,12 @@ fi
 
 IDENTIFIER="${1:?${USAGE}}"
 PORT="${2:-}"
+
+# It becomes part of a file name below.
+if [[ "${IDENTIFIER}" == */* || "${IDENTIFIER}" == -* ]]; then
+  echo "A device identifier can't hold a slash or start with a dash: ${IDENTIFIER}" >&2
+  exit 1
+fi
 
 # Must match the `certs` partition in partitions.csv.
 CERTS_OFFSET="0x3E0000"
@@ -71,15 +82,31 @@ if [[ ! -d "${certs_dir}" ]]; then
   exit 1
 fi
 
-# Newest match wins, so re-provisioning a device picks up the new certificate
-# rather than an expired one still sitting on disk.
-cert_path="$(find "${certs_dir}" -type f -name "${IDENTIFIER}*" ! -name "*key*" ! -name "*.csr" -print0 2>/dev/null | xargs -0 ls -t 2>/dev/null | head -1)"
-key_path="$(find "${certs_dir}" -type f -name "${IDENTIFIER}*key*" -print0 2>/dev/null | xargs -0 ls -t 2>/dev/null | head -1)"
+# `nh` names them <identifier>-cert.pem and <identifier>-key.pem, in a
+# directory per organization. The names are matched whole, by `find -path`
+# with the identifier's own wildcards escaped: matching on a prefix, as this
+# used to, let `device-1` pick up `device-10`'s key when that was the newer
+# file, and put one device's identity on another.
+#
+# Newest match wins, so an identifier in two organizations takes the one just
+# generated.
+escaped="$(printf '%s' "${IDENTIFIER}" | sed 's/[][*?\\]/\\&/g')"
+newest() {
+  find "${certs_dir}" -type f -path "*/${escaped}-$1.pem" -print0 2>/dev/null \
+    | xargs -0 -r ls -t 2>/dev/null | head -1
+}
+cert_path="$(newest cert)"
+key_path="$(newest key)"
 
 if [[ -z "${cert_path}" || -z "${key_path}" ]]; then
-  echo "Could not find a certificate and key for ${IDENTIFIER} under ${certs_dir}." >&2
-  echo "Files found:" >&2
-  find "${certs_dir}" -name "${IDENTIFIER}*" >&2 || true
+  echo "Could not find ${IDENTIFIER}-cert.pem and ${IDENTIFIER}-key.pem under ${certs_dir}." >&2
+  exit 1
+fi
+
+if [[ "$(dirname "${cert_path}")" != "$(dirname "${key_path}")" ]]; then
+  echo "The newest certificate and key for ${IDENTIFIER} are in different organizations:" >&2
+  echo "  ${cert_path}" >&2
+  echo "  ${key_path}" >&2
   exit 1
 fi
 
