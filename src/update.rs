@@ -17,7 +17,8 @@ pub struct UpdatePayload {
     pub firmware_meta: Option<FirmwareMeta>,
     #[serde(default)]
     pub size: Option<u64>,
-    /// SHA-256 of the whole image, uppercase hex.
+    /// SHA-256 of the whole download, uppercase hex. An update without one is
+    /// not installed: see [`UpdatePayload::expected_checksum`].
     #[serde(default)]
     pub checksum: Option<String>,
     /// Per-chunk SHA-256s, for verifying a resumed download.
@@ -79,6 +80,16 @@ impl UpdatePayload {
             (Some(url), Some(meta)) => Some((url, meta.uuid.as_str())),
             _ => None,
         }
+    }
+
+    /// The checksum the download has to match, if the update names one.
+    ///
+    /// `None` for an absent, null or blank checksum, and an update with none
+    /// is refused rather than installed unverified. NervesHub has computed one
+    /// for every upload since April 2026, before it took ESP-IDF images at
+    /// all, so every image it can offer this agent has one.
+    pub fn expected_checksum(&self) -> Option<&str> {
+        self.checksum.as_deref().map(str::trim).filter(|checksum| !checksum.is_empty())
     }
 }
 
@@ -242,6 +253,24 @@ mod tests {
             .unwrap();
 
             assert_eq!(payload.update_id, None, "{update_id}");
+        }
+    }
+
+    #[test]
+    fn a_blank_checksum_is_no_checksum() {
+        for (checksum, expected) in [
+            (json!(null), None),
+            (json!(""), None),
+            (json!("  "), None),
+            (json!(" DEADBEEF\n"), Some("DEADBEEF")),
+        ] {
+            let payload = UpdatePayload::parse(&json!({
+                "update_available": true,
+                "checksum": checksum
+            }))
+            .unwrap();
+
+            assert_eq!(payload.expected_checksum(), expected, "{checksum}");
         }
     }
 
