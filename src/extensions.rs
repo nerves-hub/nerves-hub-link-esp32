@@ -425,10 +425,19 @@ impl Extensions {
         self.attached.iter().any(|k| k == key)
     }
 
+    /// What the join offers: the extensions the application enabled, of those
+    /// the platform has.
+    fn offered(&self) -> Vec<&'static str> {
+        self.enabled
+            .offered()
+            .into_iter()
+            .filter(|key| self.version(key).is_some())
+            .collect()
+    }
+
     /// The join payload: what this device supports, and at which version.
     pub fn join_params(&self) -> Value {
         let map: Map<String, Value> = self
-            .enabled
             .offered()
             .into_iter()
             .filter_map(|key| Some((key.to_string(), json!(self.version(key)?))))
@@ -445,13 +454,31 @@ impl Extensions {
 
     /// Handle the join reply: a list of the extensions the platform attached.
     ///
-    /// Anything absent from that list stays off, however it was offered.
+    /// Anything absent from that list stays off, however it was offered. So
+    /// does anything in it that was never offered: an extension takes both
+    /// sides, and the application's half is [`Enabled`]. A reply naming one it
+    /// left off used to attach it anyway, and a device whose application had
+    /// supplied a log buffer or a location provider without enabling the
+    /// extension then sent its log, or asked a third party where it was, on
+    /// the server's say-so alone.
     pub fn on_join_reply(&mut self, response: &Value) -> Vec<Outgoing> {
         self.joined = true;
-        self.attached = response
+
+        let named: Vec<&str> = response
             .as_array()
-            .map(|keys| keys.iter().filter_map(|k| k.as_str().map(str::to_string)).collect())
+            .map(|keys| keys.iter().filter_map(Value::as_str).collect())
             .unwrap_or_default();
+
+        self.attached = self
+            .offered()
+            .into_iter()
+            .filter(|key| named.contains(key))
+            .map(str::to_string)
+            .collect();
+
+        for key in named.iter().filter(|key| !self.is_attached(key)) {
+            log::warn!("NervesHub attached the {key:?} extension, which was not offered; ignoring it");
+        }
 
         // An extension is not live until the device confirms it.
         self.attached
@@ -575,6 +602,35 @@ mod tests {
         );
         assert!(extensions.is_attached(GEO));
         assert!(!extensions.is_attached(HEALTH));
+    }
+
+    // An extension takes both sides. A server naming one the application left
+    // off doesn't get it: not confirmed, not answered, not sent logs.
+    #[test]
+    fn an_extension_that_was_not_offered_is_not_attached() {
+        let mut extensions = Extensions::new(Enabled::none().health());
+        let out = extensions.on_join_reply(&json!(["geo", "health", "logging", "made-up"]));
+
+        assert_eq!(extensions.attached(), ["health"]);
+        assert_eq!(
+            out,
+            vec![Outgoing::Send { event: "health:attached".into(), payload: json!({}) }]
+        );
+
+        assert!(extensions.on_event("geo:location:request", &json!({})).is_empty());
+        assert!(extensions.log(&LogLine::new("info", "hello")).is_empty());
+        assert!(!extensions.logging_batched());
+    }
+
+    // Nor one the invitation said the platform doesn't have, which the join
+    // then never offered.
+    #[test]
+    fn an_extension_the_platform_did_not_advertise_is_not_attached() {
+        let mut extensions = Extensions::new(Enabled::none().geo().health());
+        extensions.on_invitation(&json!({"extensions": {"health": ["0.0.1"]}}));
+        let _ = extensions.on_join_reply(&json!(["geo", "health"]));
+
+        assert_eq!(extensions.attached(), ["health"]);
     }
 
     #[test]
